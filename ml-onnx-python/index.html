@@ -1,0 +1,413 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>YOLO11 Segmentation — ONNX in the Browser</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web/dist/ort.min.js"></script>
+  <style>
+    :root { color-scheme: dark; }
+    html, body { margin:0; padding:0; background:#0b0b0f; color:#fff; font-family: system-ui, sans-serif; }
+    .wrap { display:flex; flex-direction:column; align-items:center; gap:12px; padding:16px; }
+    #stage { position:relative; display:inline-block; }
+    #video { display:none; }
+    #canvas { border-radius:12px; box-shadow: 0 10px 30px rgba(0,0,0,.4); max-width: min(92vw, 1200px); }
+    .bar { display:flex; gap:10px; align-items:center; }
+    button, select, input[type=range] {
+      background:#17171f; color:#fff; border:1px solid #2a2a33; border-radius:8px; padding:8px 10px;
+    }
+    .hint { color:#9aa0a6; font-size:12px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h2>YOLO11 Segmentation — ONNX Runtime Web</h2>
+    <div class="bar">
+      <label>Model:
+        <select id="modelSel">
+          <option value="yolo11n-seg.onnx">yolo11n-seg.onnx</option>
+        </select>
+      </label>
+      <label>Confidence: <input id="conf" type="range" min="0.1" max="0.9" step="0.05" value="0.5">
+        <span id="confVal">0.50</span>
+      </label>
+      <label>IoU: <input id="iou" type="range" min="0.3" max="0.9" step="0.05" value="0.5">
+        <span id="iouVal">0.50</span>
+      </label>
+      <button id="restart">Restart camera</button>
+    </div>
+    <div id="stage">
+      <video id="video" autoplay playsinline></video>
+      <canvas id="canvas"></canvas>
+    </div>
+    <div class="hint">
+      Tip: serve this file via a local web server (e.g. <code>python -m http.server</code>). Browsers often block camera on <code>file://</code>.
+    </div>
+  </div>
+
+<script>
+/* ==================== utilities ==================== */
+const sigmoid = (x) => 1 / (1 + Math.exp(-x));
+function softSigmoidArr(src, dst = new Float32Array(src.length)) {
+  for (let i = 0; i < src.length; i++) dst[i] = 1 / (1 + Math.exp(-src[i]));
+  return dst;
+}
+function iou(boxA, boxB) {
+  const xA = Math.max(boxA[0], boxB[0]);
+  const yA = Math.max(boxA[1], boxB[1]);
+  const xB = Math.min(boxA[2], boxB[2]);
+  const yB = Math.min(boxA[3], boxB[3]);
+  const inter = Math.max(0, xB - xA) * Math.max(0, yB - yA);
+  const areaA = Math.max(0, boxA[2] - boxA[0]) * Math.max(0, boxA[3] - boxA[1]);
+  const areaB = Math.max(0, boxB[2] - boxB[0]) * Math.max(0, boxB[3] - boxB[1]);
+  const u = areaA + areaB - inter;
+  return u <= 0 ? 0 : inter / u;
+}
+function nms(boxes, scores, iouThr = 0.5, limit = 300) {
+  const idxs = scores.map((s, i) => [s, i]).sort((a,b)=>b[0]-a[0]).map(x=>x[1]);
+  const selected = [];
+  for (const i of idxs) {
+    let keep = true;
+    for (const j of selected) {
+      if (iou(boxes[i], boxes[j]) > iouThr) { keep = false; break; }
+    }
+    if (keep) selected.push(i);
+    if (selected.length >= limit) break;
+  }
+  return selected;
+}
+// nice pastel color per class
+function colorForClass(c) {
+  const r = (Math.sin(0.3 * c + 0) * 127 + 128) | 0;
+  const g = (Math.sin(0.3 * c + 2) * 127 + 128) | 0;
+  const b = (Math.sin(0.3 * c + 4) * 127 + 128) | 0;
+  return [r, g, b];
+}
+// letterbox resize preserving aspect ratio, returns {img: canvas, ratio, pad}
+function letterbox(srcCanvas, newSize=640, color=[0,0,0]) {
+  const iw = srcCanvas.width, ih = srcCanvas.height;
+  const r = Math.min(newSize/iw, newSize/ih);
+  const nw = Math.round(iw * r), nh = Math.round(ih * r);
+  const dw = newSize - nw, dh = newSize - nh;
+  const left = Math.floor(dw/2), top = Math.floor(dh/2);
+
+  const dst = document.createElement('canvas');
+  dst.width = newSize; dst.height = newSize;
+  const dctx = dst.getContext('2d');
+  dctx.fillStyle = `rgb(${color[0]},${color[1]},${color[2]})`;
+  dctx.fillRect(0,0,newSize,newSize);
+  dctx.drawImage(srcCanvas, 0,0, iw,ih, left,top, nw,nh);
+  return { img: dst, ratio: r, pad: [left, top] };
+}
+// scale box from model 640 space back to original image (taking letterbox into account)
+function scaleBox([cx,cy,w,h], ratio, pad, origW, origH) {
+  let x1 = cx - w/2, y1 = cy - h/2, x2 = cx + w/2, y2 = cy + h/2;
+  // remove padding
+  x1 -= pad[0]; x2 -= pad[0]; y1 -= pad[1]; y2 -= pad[1];
+  // de-scale
+  x1 /= ratio; x2 /= ratio; y1 /= ratio; y2 /= ratio;
+  // clamp
+  x1 = Math.max(0, Math.min(origW, x1));
+  x2 = Math.max(0, Math.min(origW, x2));
+  y1 = Math.max(0, Math.min(origH, y1));
+  y2 = Math.max(0, Math.min(origH, y2));
+  return [x1,y1,x2,y2];
+}
+
+/* ==================== main app ==================== */
+const video = document.getElementById('video');
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d');
+const confEl = document.getElementById('conf');
+const iouEl  = document.getElementById('iou');
+const confVal = document.getElementById('confVal');
+const iouVal  = document.getElementById('iouVal');
+const modelSel = document.getElementById('modelSel');
+const restartBtn = document.getElementById('restart');
+
+confEl.addEventListener('input', ()=> confVal.textContent = (+confEl.value).toFixed(2));
+iouEl.addEventListener('input',  ()=> iouVal.textContent  = (+iouEl.value).toFixed(2));
+confVal.textContent = (+confEl.value).toFixed(2);
+iouVal.textContent  = (+iouEl.value).toFixed(2);
+
+let session = null;
+let running = false;
+let stopLoop = false;
+
+async function startCamera() {
+  const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" }, audio: false });
+  video.srcObject = stream;
+  await video.play();
+  canvas.width = video.videoWidth;
+  canvas.height = video.videoHeight;
+}
+
+restartBtn.onclick = async () => {
+  stopLoop = true;
+  await startCamera();
+  stopLoop = false;
+  loop();
+};
+
+// convert a canvas (letterboxed) to NCHW float32 normalized [0..1]
+function canvasToNCHWFloat32(cnv) {
+  const {width:W,height:H} = cnv;
+  const data = cnv.getContext('2d').getImageData(0,0,W,H).data;
+  const out = new Float32Array(1*3*W*H);
+  const size = W*H;
+  for (let i = 0; i < size; i++) {
+    out[i]             = data[i*4]   / 255; // R
+    out[i + size]      = data[i*4+1] / 255; // G
+    out[i + size*2]    = data[i*4+2] / 255; // B
+  }
+  return new ort.Tensor('float32', out, [1,3,H,W]);
+}
+
+// decode masks: (proto: [1, C, Mh, Mw]), (coeff: [C]) => [Mh, Mw] mask in proto space
+function decodeMask(proto, coeff) {
+  const C = proto.length, Mh = proto[0].length, Mw = proto[0][0].length; // proto: [C][Mh][Mw] (as nested arrays)
+  const out = new Float32Array(Mh*Mw);
+  for (let c=0;c<C;c++) {
+    const k = coeff[c];
+    if (Math.abs(k) < 1e-6) continue;
+    for (let y=0;y<Mh;y++) {
+      const row = proto[c][y];
+      let base = y*Mw;
+      for (let x=0;x<Mw;x++) out[base+x] += row[x]*k;
+    }
+  }
+  // sigmoid
+  for (let i=0;i<out.length;i++) out[i] = 1/(1+Math.exp(-out[i]));
+  return { data: out, w: Mw, h: Mh };
+}
+
+function resizeMaskToCanvas(mask, modelInput, ratio, pad, outW, outH, box=null) {
+  // create an ImageData the size of the model input (e.g., 640x640) from proto-space
+  // proto is typically stride-4 of input (e.g., 160x160 for 640). We scale to 640 first, then unletterbox.
+  const scaleTo = modelInput;
+  const tmp = document.createElement('canvas');
+  tmp.width = mask.w; tmp.height = mask.h;
+  const tctx = tmp.getContext('2d');
+  // write grayscale to tmp
+  const id = tctx.createImageData(mask.w, mask.h);
+  for (let i=0;i<mask.data.length;i++) {
+    const v = Math.max(0, Math.min(255, Math.round(mask.data[i]*255)));
+    id.data[i*4+0]=v; id.data[i*4+1]=v; id.data[i*4+2]=v; id.data[i*4+3]=255;
+  }
+  tctx.putImageData(id,0,0);
+
+  // scale up to model input
+  const tmp2 = document.createElement('canvas');
+  tmp2.width = scaleTo; tmp2.height = scaleTo;
+  const t2 = tmp2.getContext('2d');
+  t2.imageSmoothingEnabled = true;
+  t2.drawImage(tmp, 0,0, tmp.width,tmp.height, 0,0, scaleTo,scaleTo);
+
+  // crop out padding (reverse letterbox) and scale back to original canvas size
+  const crop = document.createElement('canvas');
+  crop.width = Math.round((scaleTo - pad[0]*2));
+  crop.height = Math.round((scaleTo - pad[1]*2));
+  const cctx = crop.getContext('2d');
+  cctx.drawImage(tmp2, pad[0], pad[1], crop.width, crop.height, 0, 0, crop.width, crop.height);
+
+  const final = document.createElement('canvas');
+  final.width = outW; final.height = outH;
+  final.getContext('2d').drawImage(crop, 0,0, crop.width,crop.height, 0,0, outW,outH);
+
+  // if we want to crop to the bounding box region only, apply it here as an alpha mask
+  if (box) {
+    const fctx = final.getContext('2d');
+    const img = fctx.getImageData(0,0,outW,outH);
+    const [x1,y1,x2,y2] = box.map(v=>Math.round(v));
+    for (let y=0;y<outH;y++) {
+      for (let x=0;x<outW;x++) {
+        const i = (y*outW + x) * 4 + 3; // alpha
+        if (x < x1 || x > x2 || y < y1 || y > y2) img.data[i] = 0;
+      }
+    }
+    fctx.putImageData(img,0,0);
+  }
+  return final;
+}
+
+// draw a colored semi-transparent mask onto ctx using a grayscale source canvas
+function paintMask(ctx, maskCanvas, color=[0,255,0], thresh=0.5, alpha=0.45) {
+  const w = maskCanvas.width, h = maskCanvas.height;
+  const mctx = maskCanvas.getContext('2d');
+  const m = mctx.getImageData(0,0,w,h);
+  const out = ctx.getImageData(0,0,w,h);
+  for (let i=0;i<w*h;i++) {
+    const v = m.data[i*4]; // grayscale 0..255
+    if (v/255 >= thresh) {
+      out.data[i*4+0] = Math.round(out.data[i*4+0]*(1-alpha) + color[0]*alpha);
+      out.data[i*4+1] = Math.round(out.data[i*4+1]*(1-alpha) + color[1]*alpha);
+      out.data[i*4+2] = Math.round(out.data[i*4+2]*(1-alpha) + color[2]*alpha);
+    }
+  }
+  ctx.putImageData(out,0,0);
+}
+
+/* ====== model specifics (YOLO11-seg ONNX layout) ======
+Expected outputs (typical Ultralytics seg export):
+- One tensor: [1, N, 4 + C + M]  with (cx,cy,w,h) in input pixels, raw class scores (pre-sigmoid), and M mask coeffs
+- One tensor (proto): [1, M, Mh, Mw]   (e.g., M=32, Mh=160, Mw=160 for 640 input)
+
+We’ll autodetect which output is which by shape.
+======================================================= */
+function parseOutputs(outputs) {
+  let det, proto;
+  for (const name in outputs) {
+    const t = outputs[name];
+    const shape = t.dims;
+    if (shape.length === 3) det = t;             // [1, N, 4+C+M]
+    else if (shape.length === 4) proto = t;      // [1, M, Mh, Mw]
+  }
+  if (!det || !proto) throw new Error("Unexpected ONNX outputs. Need [1,N,4+C+M] & [1,M,Mh,Mw].");
+  return { det, proto };
+}
+
+function tensorToNested(protoT) {
+  // Convert proto [1,M,Mh,Mw] into nested JS array proto[M][Mh][Mw]
+  const [b, M, Mh, Mw] = protoT.dims;
+  const data = protoT.data; // Float32Array
+  const out = new Array(M);
+  let idx = 0;
+  for (let m=0;m<M;m++) {
+    const plane = new Array(Mh);
+    for (let y=0;y<Mh;y++) {
+      const row = new Float32Array(Mw);
+      for (let x=0;x<Mw;x++) row[x] = data[idx++];
+      plane[y] = row;
+    }
+    out[m] = plane;
+  }
+  return out;
+}
+
+/* ==================== boot ==================== */
+async function init() {
+  // Load ORT with wasm
+  session = await ort.InferenceSession.create(modelSel.value, {
+    executionProviders: ['wasm'], // try ['webgl'] if you enable the webgl EP build
+    graphOptimizationLevel: 'all'
+  });
+  await startCamera();
+  running = true;
+  loop();
+}
+
+async function loop() {
+  if (!running) return;
+
+  // 1) draw current video frame to a working canvas
+  const w = canvas.width, h = canvas.height;
+  const src = document.createElement('canvas');
+  src.width = w; src.height = h;
+  src.getContext('2d').drawImage(video, 0, 0, w, h);
+
+  // 2) letterbox -> model input 640
+  const inpSize = 640;
+  const { img: lb, ratio, pad } = letterbox(src, inpSize);
+
+  // 3) NCHW float32 tensor
+  const inputTensor = canvasToNCHWFloat32(lb);
+
+  // 4) run
+  const feeds = { [session.inputNames[0]]: inputTensor };
+  const raw = await session.run(feeds);
+  const { det, proto } = parseOutputs(raw);
+
+  const detData = det.data; // Float32Array of length N*(4+C+M)
+  const N = det.dims[1];
+  const ch = det.dims[2];
+
+  // We don't know C,M from the model directly; infer from proto and ch: ch = 4 + C + M
+  const M = proto.dims[1];          // mask coeff dim
+  const C = ch - 4 - M;
+
+  // 5) decode boxes + classes + take confidences
+  const boxes = [];
+  const scores = [];
+  const classes = [];
+  const coeffs = []; // per detection, Float32Array(M)
+
+  const confThr = +confEl.value;
+
+  for (let i=0;i<N;i++) {
+    const base = i*ch;
+    const cx = detData[base+0], cy = detData[base+1], ww = detData[base+2], hh = detData[base+3];
+
+    // class scores -> probabilities
+    let maxC = -Infinity, maxIdx = -1;
+    for (let c=0;c<C;c++) {
+      const v = sigmoid(detData[base+4+c]);
+      if (v > maxC) { maxC = v; maxIdx = c; }
+    }
+    const conf = maxC; // YOLOv8/11-seg typically uses class prob as confidence
+
+    if (conf < confThr) continue;
+
+    // coeffs
+    const k = new Float32Array(M);
+    for (let m=0;m<M;m++) k[m] = detData[base+4+C+m];
+
+    // scale box back to original
+    const box = scaleBox([cx,cy,ww,hh], ratio, pad, w, h);
+
+    boxes.push(box);
+    scores.push(conf);
+    classes.push(maxIdx);
+    coeffs.push(k);
+  }
+
+  // 6) NMS
+  const keep = nms(boxes, scores, +iouEl.value, 300);
+
+  // Prepare drawing
+  // First draw the raw frame
+  ctx.drawImage(video, 0, 0, w, h);
+
+  // convert proto to nested for mask decoding once
+  const protoNested = tensorToNested(proto);
+
+  for (const idx of keep) {
+    const box = boxes[idx];
+    const cls = classes[idx];
+    const score = scores[idx];
+    const k = coeffs[idx];
+
+    // 7) decode mask at proto res, upscale to canvas, unletterbox, and crop to box
+    const decoded = decodeMask(protoNested, k);           // {data,w: Mw,h: Mh}
+    const maskCanvas = resizeMaskToCanvas(decoded, inpSize, ratio, pad, w, h, box);
+
+    // 8) paint mask
+    const col = colorForClass(cls);
+    paintMask(ctx, maskCanvas, col, 0.5, 0.45);
+
+    // 9) draw bbox + label
+    const [x1,y1,x2,y2] = box;
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = `rgb(${col[0]},${col[1]},${col[2]})`;
+    ctx.strokeRect(x1,y1, x2-x1, y2-y1);
+
+    const label = `cls ${cls} ${score.toFixed(2)}`;
+    const tw = ctx.measureText(label).width + 10;
+    const th = 18;
+    ctx.fillStyle = `rgba(${col[0]},${col[1]},${col[2]},0.9)`;
+    ctx.fillRect(x1, Math.max(0,y1-th), tw, th);
+    ctx.fillStyle = '#000';
+    ctx.font = '12px system-ui, sans-serif';
+    ctx.fillText(label, x1+5, Math.max(12, y1-5));
+  }
+
+  if (!stopLoop) requestAnimationFrame(loop);
+}
+
+// start!
+init().catch(err => {
+  console.error(err);
+  alert("Failed to initialize: " + err.message);
+});
+</script>
+</body>
+</html>

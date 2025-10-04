@@ -1,0 +1,144 @@
+.App {
+  text-align: center;
+}
+
+.App-logo {
+  height: 40vmin;
+  pointer-events: none;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .App-logo {
+    animation: App-logo-spin infinite 20s linear;
+  }
+}
+
+.App-header {
+  background-color: #282c34;
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  font-size: calc(10px + 2vmin);
+  color: white;
+}
+
+.Container {
+  position: relative;
+}
+.Canvas {
+  position: absolute;
+  top: 0;
+  left: 0;
+}
+.TestButton {
+  position: absolute;
+  top: 300px;
+  left: 250px;
+  width: 130px;
+  height: 80px;
+  background: transparent;
+  border: none;
+  font-size: 15px;
+  transform: skewX(350deg);
+  text-transform: uppercase;
+  transition: 0.5s;
+}
+.TestButton:after {
+  position: absolute;
+  content: "";
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  background: linear-gradient(93deg, #eb00ff45, #00a6ff8a);
+  border: 15px solid #0000000f;
+  font-size: 15px;
+  transition: 0.5s;
+  backdrop-filter: blur(5px);
+  z-index: -1;
+}
+.TestButton.hover:after,
+.TestButton:hover:after {
+  background-color: #15414670;
+  backdrop-filter: blur(2px);
+  border: 0px;
+}
+.TestButton:before {
+  position: absolute;
+  content: "";
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  background: linear-gradient(0deg, #eb00ff45, #00a6ff8a);
+  border: 10px;
+  z-index: -1;
+  transition: opacity 0.5s linear;
+  opacity: 0;
+}
+.TestButton_2 {
+  top: 400px;
+}
+.TestButton_3 {
+  top: 500px;
+}
+.TestButton_4 {
+  top: 100px;
+}
+.TestButton_panel {
+  width: 150px;
+  /* transform: none; */
+  top: 130px;
+  left: auto;
+  right: 320px;
+}
+.TestButton_panel_landmark {
+  width: 250px;
+  /* transform: none; */
+  top: 230px;
+  left: auto;
+  right: 220px;
+}
+.TestButton.hover,
+.TestButton:hover {
+  background-color: #15414670;
+  backdrop-filter: blur(2px);
+}
+.TestButton:hover:before {
+  opacity: 1;
+  border: 5px;
+  background: linear-gradient(0deg, #0063ff45, #0076ff8a);
+}
+
+.TestButton:active,
+.TestButton.active {
+  background-color: #7073c0a1;
+}
+.TestButton_Text {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+}
+.MenuBanner {
+  position: absolute;
+  width: 400px;
+  height: 600px;
+  top: 100px;
+  right: 100px;
+  background: linear-gradient(47deg, #0016ff45, #00a6ff59);
+  backdrop-filter: blur(5px);
+  border-radius: 5px;
+}
+
+.MenuBanner:hover,
+.MenuBanner.hover {
+  /* background-color: #15414670;
+  backdrop-filter: blur(2px); */
+}
+
+.MenuBanner:active,
+.MenuBanner.active {
+  background-color: #7073c0a1;
+}
